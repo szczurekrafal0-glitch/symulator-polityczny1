@@ -608,6 +608,21 @@ function fmtDate(d) {
   return `${MONTHS_PL[d.month - 1]} ${d.year}`;
 }
 
+// Silnik symulacji działa w krokach miesięcznych; zdarzenia przypisujemy do
+// pierwszego dnia danego miesiąca, aby historia zawsze zawierała pełną datę.
+function fmtExactDate(d) {
+  if (!d) return "—";
+  return `01.${String(d.month).padStart(2, "0")}.${d.year}`;
+}
+
+function leaderNameAtDate(history, partyId, date, fallback = "Nieznany") {
+  const entries = (history || []).filter((h) => h.partyId === partyId);
+  const stamp = (d) => (Number(d?.year) || 0) * 12 + ((Number(d?.month) || 1) - 1);
+  const target = stamp(date);
+  const match = entries.find((h) => stamp(h.from) <= target && (!h.to || stamp(h.to) >= target));
+  return match?.name || fallback;
+}
+
 function fmtSavedAt(iso) {
   try {
     return new Date(iso).toLocaleString("pl-PL", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -1800,6 +1815,8 @@ function migrateGameState(raw) {
   if (state.player === undefined) state.player = null;
   if (!state.playerRelations) state.playerRelations = {};
   if (!state.npcs) state.npcs = {};
+  if (state.registry) state.npcs = ensureNpcsForParties(state.npcs, state.registry);
+  if (!state.partyLeaderHistory) state.partyLeaderHistory = Object.values(state.registry || {}).map((party) => ({ partyId: party.id, from: { ...(state.startDate || state.date) }, to: null, name: state.npcs["npc_leader_" + party.id]?.name || "Nieznany lider" }));
   if (!state.playerCareerHistory) state.playerCareerHistory = [];
   if (!state.playerDecisionHistory) state.playerDecisionHistory = [];
   if (!state.playerEventHistory) state.playerEventHistory = [];
@@ -2206,6 +2223,12 @@ function buildInitialState(config) {
     governmentHistory: [
       { from: { ...startDate }, to: null, label: government.label, coalition: government.coalition, pm: government.pm },
     ],
+    partyLeaderHistory: Object.values(registry).map((party) => ({
+      partyId: party.id,
+      from: { ...startDate },
+      to: null,
+      name: npcs["npc_leader_" + party.id]?.name || "Nieznany lider",
+    })),
     electionsArchive: [],
     settings: {
       dissolutionEnabled: !!config.settings?.dissolutionEnabled,
@@ -3445,14 +3468,14 @@ const RANDOM_WORLD_EVENTS = [
     id: "leader_resigns", weight: 2,
     apply: (ctx) => {
       const p = pickOne(ctx.active);
-      return { polls: applyPollDeltas(ctx.polls, { [p.id]: -rr(1.5, 4) }), note: `Niespodziewana rezygnacja lidera partii ${p.full} pogrąża ugrupowanie w chaosie.` };
+      return { polls: applyPollDeltas(ctx.polls, { [p.id]: -rr(1.5, 4) }), note: `Niespodziewana rezygnacja lidera partii ${p.full} pogrąża ugrupowanie w chaosie.`, affectedPartyId: p.id };
     },
   },
   {
     id: "new_charismatic_leader", weight: 2,
     apply: (ctx) => {
       const p = pickOne(ctx.active);
-      return { polls: applyPollDeltas(ctx.polls, { [p.id]: rr(1.5, 4.5) }), note: `Charyzmatyczny nowy lider elektryzuje wyborców — ${p.full} zyskuje w sondażach.` };
+      return { polls: applyPollDeltas(ctx.polls, { [p.id]: rr(1.5, 4.5) }), note: `Charyzmatyczny nowy lider elektryzuje wyborców — ${p.full} zyskuje w sondażach.`, affectedPartyId: p.id };
     },
   },
   {
@@ -3540,7 +3563,7 @@ function rollRandomWorldEvent(polls, registry, government, protectedIds = []) {
   const evt = pickOne(weighted);
   const result = evt.apply(ctx);
   if (!result) return null;
-  return { polls: result.polls, notes: [{ text: result.note, major: !!evt.major, id: evt.id }] };
+  return { polls: result.polls, notes: [{ text: result.note, major: !!evt.major, id: evt.id, affectedPartyId: result.affectedPartyId || null }] };
 }
 
 function pickRandom(arr, n) {
@@ -5814,6 +5837,7 @@ function PlayerModeTab({ state, onToggleDecision, onNegotiateCoalition, onAutoFo
 export default function PolskiSymulatorPolityczny() {
   const [state, setState] = useState(null);
   const [activeTab, setActiveTab] = useState("panel");
+  const [selectedHistoryPartyId, setSelectedHistoryPartyId] = useState("");
   const [saves, setSaves] = useState(() => readSavesFromStorage());
   const [autosave] = useState(() => {
     const raw = readAutosaveFromStorage();
@@ -5968,7 +5992,7 @@ export default function PolskiSymulatorPolityczny() {
 
       const label = `${MONTHS_PL[newDate.month - 1]} '${String(newDate.year).slice(2)}`;
 
-      let { schedule, sejmSeats, senatSeats, epSeats, sejmikControl, government, president, log, electionsArchive, registry, presidentHistory, governmentHistory, sejmSeatsTotal } = prev;
+      let { schedule, sejmSeats, senatSeats, epSeats, sejmikControl, government, president, log, electionsArchive, registry, presidentHistory, governmentHistory, partyLeaderHistory, npcs, sejmSeatsTotal } = prev;
       sejmSeatsTotal = Number(sejmSeatsTotal) > 0 ? sejmSeatsTotal : SEJM_SEATS;
       let polls = shockedPolls;
       registry = { ...registry };
@@ -5979,6 +6003,8 @@ export default function PolskiSymulatorPolityczny() {
       let playerElectionSeatLoss = false;
       presidentHistory = [...(presidentHistory || [{ from: { ...prev.startDate }, to: null, name: prev.president.name, note: prev.president.note }])];
       governmentHistory = [...(governmentHistory || [{ from: { ...prev.startDate }, to: null, label: prev.government.label, coalition: prev.government.coalition, pm: prev.government.pm }])];
+      npcs = ensureNpcsForParties(npcs || {}, registry);
+      partyLeaderHistory = [...(partyLeaderHistory || Object.values(registry).map((party) => ({ partyId: party.id, from: { ...prev.startDate }, to: null, name: npcs["npc_leader_" + party.id]?.name || "Nieznany lider" })))];
 
       // Naniesienie wpływu gracza na sondaż jego partii (jeśli dotyczy) — zawsze
       // PRZED sprawdzeniem harmonogramu wyborów, tak aby ewentualne wybory w tym
@@ -6009,11 +6035,33 @@ export default function PolskiSymulatorPolityczny() {
           if (!ev) break;
           polls = ev.polls;
           ev.notes.forEach((n) => {
+            if ((n.id === "leader_resigns" || n.id === "new_charismatic_leader") && n.affectedPartyId && registry[n.affectedPartyId]) {
+              const partyId = n.affectedPartyId;
+              const leaderKey = "npc_leader_" + partyId;
+              const oldName = npcs[leaderKey]?.name || "Nieznany lider";
+              const newName = generateNpcName();
+              npcs = { ...npcs, [leaderKey]: { ...(npcs[leaderKey] || {}), id: leaderKey, name: newName, role: "Lider partii", partyId, ideology: registry[partyId].bloc } };
+              const lastLeader = [...partyLeaderHistory].reverse().find((h) => h.partyId === partyId && !h.to);
+              if (lastLeader) partyLeaderHistory = partyLeaderHistory.map((h) => h === lastLeader ? { ...h, to: { ...newDate } } : h);
+              partyLeaderHistory.push({ partyId, from: { ...newDate }, to: null, name: newName });
+              log.push({ date: fmtDate(newDate), text: `👤 Zmiana lidera partii ${registry[partyId].full}: ${oldName} → ${newName}.` });
+            }
             log.push({ date: fmtDate(newDate), text: `${n.major ? "⚡" : "🌀"} ${n.text}` });
             if (n.major && prev.gameMode === "player") stopReasons.push(`Ważne wydarzenie na scenie politycznej: ${n.text}`);
           });
         }
       }
+
+      // Partie powstałe w trakcie symulacji również otrzymują pierwszy wpis
+      // w chronologii przywództwa.
+      npcs = ensureNpcsForParties(npcs, registry);
+      Object.values(registry).forEach((party) => {
+        const hasCurrentLeader = partyLeaderHistory.some((h) => h.partyId === party.id && !h.to);
+        if (!hasCurrentLeader) partyLeaderHistory.push({
+          partyId: party.id, from: { ...newDate }, to: null,
+          name: npcs["npc_leader_" + party.id]?.name || "Nieznany lider",
+        });
+      });
 
       if (sameDate(newDate, schedule.sejm) && prevActiveParties.length) {
         const exempt = minorityExemptIds(polls, registry);
@@ -6480,6 +6528,8 @@ export default function PolskiSymulatorPolityczny() {
         president,
         presidentHistory,
         governmentHistory,
+        partyLeaderHistory,
+        npcs,
         electionsArchive,
         log: log.slice(-40),
         pendingCoalition: pendingCoalitionResult,
@@ -6851,6 +6901,8 @@ export default function PolskiSymulatorPolityczny() {
   // składu koalicji) są łączone w jeden wpis do zakładki "Prezydenci i premierzy".
   const presidentBlocks = useMemo(() => buildPresidentBlocks(safeState.presidentHistory), [safeState.presidentHistory]);
   const premierBlocks = useMemo(() => buildPremierBlocks(safeState.governmentHistory), [safeState.governmentHistory]);
+  const historyPartyId = selectedHistoryPartyId || Object.keys(safeState.registry || {})[0] || "";
+  const selectedPartyLeaderHistory = (safeState.partyLeaderHistory || []).filter((h) => h.partyId === historyPartyId);
 
   // Wszystkie id partii, które kiedykolwiek pojawiły się w historii sondaży —
   // potrzebne, aby wykres trendu poprawnie rysował linie także dla partii
@@ -7435,7 +7487,7 @@ export default function PolskiSymulatorPolityczny() {
                       <span className="text-slate-500 font-mono w-5 shrink-0">{idx + 1}.</span>
                       <div>
                         <span className="text-slate-100 font-medium">{b.name}</span>{" "}
-                        <span className="text-slate-500 font-mono">{fmtYearRange(b.from, b.to)}</span>
+                        <span className="text-slate-500 font-mono">{fmtExactDate(b.from)} – {b.to ? fmtExactDate(b.to) : "nadal"}</span>
                         {b.terms > 1 && (
                           <span className="text-slate-600"> ({b.terms} kadencje)</span>
                         )}
@@ -7464,9 +7516,9 @@ export default function PolskiSymulatorPolityczny() {
                         <span className="text-slate-500 font-mono w-5 shrink-0">{idx + 1}.</span>
                         <div>
                           <span className="text-slate-100 font-medium">
-                            {pmParty ? `Premier (${pmParty.name})` : "Brak premiera / rząd niesformowany"}
+                            {pmParty ? `Premier: ${leaderNameAtDate(safeState.partyLeaderHistory, b.pm, b.from, safeState.npcs?.["npc_leader_" + b.pm]?.name || "Nieznany")} (${pmParty.name})` : "Brak premiera / rząd niesformowany"}
                           </span>{" "}
-                          <span className="text-slate-500 font-mono">{fmtYearRange(b.from, b.to)}</span>
+                          <span className="text-slate-500 font-mono">{fmtExactDate(b.from)} – {b.to ? fmtExactDate(b.to) : "nadal"}</span>
                           {b.segments.length > 1 && (
                             <p className="text-slate-500 text-xs mt-0.5">
                               (
@@ -7475,7 +7527,7 @@ export default function PolskiSymulatorPolityczny() {
                                 return (
                                   <span key={sidx}>
                                     {sidx > 0 ? "; " : ""}
-                                    {fmtYearRange(seg.from, seg.to)} w rządzie {seg.coalition.length > 1 ? "partie" : "partia"} {partyNames}
+                                    {fmtExactDate(seg.from)} – {seg.to ? fmtExactDate(seg.to) : "nadal"} w rządzie {seg.coalition.length > 1 ? "partie" : "partia"} {partyNames}
                                   </span>
                                 );
                               })}
@@ -7494,6 +7546,28 @@ export default function PolskiSymulatorPolityczny() {
                   );
                 })}
               </ol>
+            </div>
+
+            {/* LIDERZY WYBRANEJ PARTII */}
+            <div className="bg-slate-900 border border-slate-800 rounded-lg p-4 lg:col-span-2">
+              <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+                <div className="text-sm uppercase tracking-wide text-slate-400">Chronologia liderów partii</div>
+                <select value={historyPartyId} onChange={(e) => setSelectedHistoryPartyId(e.target.value)} className="bg-slate-950 border border-slate-700 rounded px-3 py-2 text-sm text-slate-200">
+                  {Object.values(safeState.registry || {}).map((party) => <option key={party.id} value={party.id}>{party.full || party.name}</option>)}
+                </select>
+              </div>
+              {!historyPartyId ? <p className="text-sm text-slate-500">Brak partii w rejestrze.</p> : selectedPartyLeaderHistory.length === 0 ? <p className="text-sm text-slate-500">Brak zapisanej historii liderów tej partii.</p> : (
+                <ol className="space-y-2">
+                  {selectedPartyLeaderHistory.map((leader, idx) => (
+                    <li key={`${leader.partyId}-${idx}`} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
+                      <span className="text-slate-500 font-mono">{idx + 1}.</span>
+                      <span className="text-slate-100 font-medium">{leader.name}</span>
+                      <span className="text-slate-500 font-mono">{fmtExactDate(leader.from)} – {leader.to ? fmtExactDate(leader.to) : "nadal"}</span>
+                    </li>
+                  ))}
+                </ol>
+              )}
+              <p className="text-xs text-slate-600 mt-3">Zmiany liderów są rejestrowane przy wydarzeniach rezygnacji lub pojawienia się nowego lidera. Symulacja działa w krokach miesięcznych, dlatego data zdarzenia to pierwszy dzień danego miesiąca.</p>
             </div>
           </div>
         )}
