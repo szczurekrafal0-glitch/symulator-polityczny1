@@ -1014,6 +1014,18 @@ function ensureNpcsForParties(npcs, registry) {
   return next;
 }
 
+// Naprawia wpisy historii utworzone we wcześniejszej wersji bez nazw liderów.
+// Dla wpisów oznaczonych jako "Nieznany" podstawiamy istniejące nazwisko NPC,
+// dzięki czemu zapis gry nie pokazuje pustego/nieznanego lidera po migracji.
+function repairPartyLeaderHistory(history, npcs, registry) {
+  return (history || []).map((entry) => {
+    const currentName = npcs?.["npc_leader_" + entry.partyId]?.name;
+    const invalidName = !entry.name || /^nieznany(?: lider)?$/i.test(String(entry.name).trim());
+    if (invalidName && currentName) return { ...entry, name: currentName };
+    return entry;
+  });
+}
+
 // ---------------------------------------------------------------------------
 // §9 FRAKCJE WEWNĄTRZ PARTII
 // ---------------------------------------------------------------------------
@@ -1816,7 +1828,24 @@ function migrateGameState(raw) {
   if (!state.playerRelations) state.playerRelations = {};
   if (!state.npcs) state.npcs = {};
   if (state.registry) state.npcs = ensureNpcsForParties(state.npcs, state.registry);
+  // Starsze wersje zapisywały zwycięzcę wyborów jako „Kandydat(ka) obozu …”.
+  // Zastąp ten opis pełnym imieniem i nazwiskiem lidera zwycięskiej partii.
+  if (state.president?.name && /^Kandydat\(ka\) obozu\s+/i.test(state.president.name)) {
+    const blocLabel = state.president.name.replace(/^Kandydat\(ka\) obozu\s+/i, "").trim();
+    const winningParty = Object.values(state.registry || {}).find((party) => party.full === blocLabel || party.name === blocLabel);
+    const actualName = winningParty && state.npcs["npc_leader_" + winningParty.id]?.name;
+    if (actualName) {
+      state.president = { ...state.president, name: actualName };
+      if (Array.isArray(state.presidentHistory) && state.presidentHistory.length) {
+        const last = state.presidentHistory.length - 1;
+        if (/^Kandydat\(ka\) obozu\s+/i.test(state.presidentHistory[last].name || "")) {
+          state.presidentHistory[last] = { ...state.presidentHistory[last], name: actualName };
+        }
+      }
+    }
+  }
   if (!state.partyLeaderHistory) state.partyLeaderHistory = Object.values(state.registry || {}).map((party) => ({ partyId: party.id, from: { ...(state.startDate || state.date) }, to: null, name: state.npcs["npc_leader_" + party.id]?.name || "Nieznany lider" }));
+  state.partyLeaderHistory = repairPartyLeaderHistory(state.partyLeaderHistory, state.npcs, state.registry || {});
   if (!state.playerCareerHistory) state.playerCareerHistory = [];
   if (!state.playerDecisionHistory) state.playerDecisionHistory = [];
   if (!state.playerEventHistory) state.playerEventHistory = [];
@@ -2188,9 +2217,11 @@ function buildInitialState(config) {
   let regionalStrength = null;
   let factions = {};
   const activeScandals = [];
+  // Liderzy NPC są potrzebni również w zwykłym trybie symulacji:
+  // kandydaci na prezydenta są wybierani spośród liderów partii.
+  npcs = ensureNpcsForParties({}, registry);
   if (gameMode === "player" && config.playerConfig) {
     player = createDefaultPlayerState(config.playerConfig, registry);
-    npcs = ensureNpcsForParties({}, registry);
     world = createDefaultWorldState();
     regionalStrength = createDefaultRegionalStrength(player.region);
     factions = ensureFactionsForParties({}, registry);
@@ -6005,6 +6036,7 @@ export default function PolskiSymulatorPolityczny() {
       governmentHistory = [...(governmentHistory || [{ from: { ...prev.startDate }, to: null, label: prev.government.label, coalition: prev.government.coalition, pm: prev.government.pm }])];
       npcs = ensureNpcsForParties(npcs || {}, registry);
       partyLeaderHistory = [...(partyLeaderHistory || Object.values(registry).map((party) => ({ partyId: party.id, from: { ...prev.startDate }, to: null, name: npcs["npc_leader_" + party.id]?.name || "Nieznany lider" })))];
+      partyLeaderHistory = repairPartyLeaderHistory(partyLeaderHistory, npcs, registry);
 
       // Naniesienie wpływu gracza na sondaż jego partii (jeśli dotyczy) — zawsze
       // PRZED sprawdzeniem harmonogramu wyborów, tak aby ewentualne wybory w tym
@@ -6182,7 +6214,12 @@ export default function PolskiSymulatorPolityczny() {
         // na zawsze, nawet gdy wybory wygrywa ktoś inny.
         const playerWasPresident = playerPatch && playerPatch.player.role === "president";
         const playerRunsThisElection = playerIsCandidate || playerWasPresident;
-        let contenders = prevActiveParties.map((p) => ({ id: p.id, full: p.full, poll: polls[p.id] }));
+        let contenders = prevActiveParties.map((p) => ({
+          id: p.id,
+          full: p.full,
+          candidateName: npcs["npc_leader_" + p.id]?.name || generateNpcName(),
+          poll: polls[p.id],
+        }));
         if (playerRunsThisElection) {
           const playerScore = clamp(playerPatch.player.stats.popularity * 0.6 + playerPatch.player.stats.recognition * 0.4, 0, 100);
           const partyBoost = playerPatch.player.partyId ? (polls[playerPatch.player.partyId] || 0) * 0.3 : 0;
@@ -6202,7 +6239,10 @@ export default function PolskiSymulatorPolityczny() {
           president = { name: playerPatch.player.name, note: `wygrał(a) II turę wyborów prezydenckich ${fmtDate(newDate)} wynikiem ${pct(secondRound[winner.id])} — polityk/polityczka spoza tradycyjnych struktur partyjnych.` };
           playerPresidentResult = true;
         } else {
-          president = { name: `Kandydat(ka) obozu ${winner.full}`, note: `wygrał(a) II turę wyborów prezydenckich ${fmtDate(newDate)} wynikiem ${pct(secondRound[winner.id])}` };
+          president = {
+            name: winner.candidateName || npcs["npc_leader_" + winner.id]?.name || generateNpcName(),
+            note: `kandydat(ka) obozu ${winner.full}; wygrał(a) II turę wyborów prezydenckich ${fmtDate(newDate)} wynikiem ${pct(secondRound[winner.id])}`,
+          };
           if (playerRunsThisElection) playerPresidentResult = false;
         }
         schedule.prezydent = addYears(newDate, 5);
