@@ -1828,6 +1828,21 @@ function migrateGameState(raw) {
   if (!state.playerRelations) state.playerRelations = {};
   if (!state.npcs) state.npcs = {};
   if (state.registry) state.npcs = ensureNpcsForParties(state.npcs, state.registry);
+  // Prezydent i premier muszą być dwiema różnymi osobami. W starszych
+  // zapisach prezydent mógł mieć nazwisko lidera partii będącego premierem.
+  const currentPmId = state.government?.pm;
+  const currentPmName = currentPmId ? state.npcs["npc_leader_" + currentPmId]?.name : null;
+  if (currentPmName && state.president?.name === currentPmName) {
+    let replacementPresidentName = generateNpcName();
+    while (replacementPresidentName === currentPmName) replacementPresidentName = generateNpcName();
+    state.president = { ...state.president, name: replacementPresidentName };
+    if (Array.isArray(state.presidentHistory) && state.presidentHistory.length) {
+      const last = state.presidentHistory.length - 1;
+      if (state.presidentHistory[last].name === currentPmName) {
+        state.presidentHistory[last] = { ...state.presidentHistory[last], name: replacementPresidentName };
+      }
+    }
+  }
   // Starsze wersje zapisywały zwycięzcę wyborów jako „Kandydat(ka) obozu …”.
   // Zastąp ten opis pełnym imieniem i nazwiskiem lidera zwycięskiej partii.
   if (state.president?.name && /^Kandydat\(ka\) obozu\s+/i.test(state.president.name)) {
@@ -6214,12 +6229,16 @@ export default function PolskiSymulatorPolityczny() {
         // na zawsze, nawet gdy wybory wygrywa ktoś inny.
         const playerWasPresident = playerPatch && playerPatch.player.role === "president";
         const playerRunsThisElection = playerIsCandidate || playerWasPresident;
-        let contenders = prevActiveParties.map((p) => ({
-          id: p.id,
-          full: p.full,
-          candidateName: npcs["npc_leader_" + p.id]?.name || generateNpcName(),
-          poll: polls[p.id],
-        }));
+        const currentPmName = government.pm ? npcs["npc_leader_" + government.pm]?.name : null;
+        let contenders = prevActiveParties.map((p) => {
+          let candidateName = npcs["npc_leader_" + p.id]?.name || generateNpcName();
+          // Lider partii będącej u władzy jest premierem; w wyborach
+          // prezydenckich startuje więc inna osoba z tego samego obozu.
+          if (currentPmName && candidateName === currentPmName) {
+            do { candidateName = generateNpcName(); } while (candidateName === currentPmName);
+          }
+          return { id: p.id, full: p.full, candidateName, poll: polls[p.id] };
+        });
         if (playerRunsThisElection) {
           const playerScore = clamp(playerPatch.player.stats.popularity * 0.6 + playerPatch.player.stats.recognition * 0.4, 0, 100);
           const partyBoost = playerPatch.player.partyId ? (polls[playerPatch.player.partyId] || 0) * 0.3 : 0;
