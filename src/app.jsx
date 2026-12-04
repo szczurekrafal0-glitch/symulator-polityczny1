@@ -149,9 +149,9 @@ function writeAutosaveToStorage(state) {
 // FUNKCJE POMOCNICZE — MATEMATYKA WYBORCZA
 // ---------------------------------------------------------------------------
 
-function dhondt(pollsObj, totalSeats, thresholdPct, exemptIds = []) {
+function dhondt(pollsObj, totalSeats, thresholdPct, exemptIds = [], thresholdsById = null) {
   const ids = Object.keys(pollsObj);
-  const eligible = ids.filter((id) => (pollsObj[id] || 0) >= thresholdPct || exemptIds.includes(id));
+  const eligible = ids.filter((id) => (pollsObj[id] || 0) >= (thresholdsById?.[id] ?? thresholdPct) || exemptIds.includes(id));
   const seats = {};
   ids.forEach((id) => (seats[id] = 0));
   for (let i = 0; i < totalSeats; i++) {
@@ -173,6 +173,17 @@ function dhondt(pollsObj, totalSeats, thresholdPct, exemptIds = []) {
 // z krajowego progu wyborczego do Sejmu (próg dalej obowiązuje pozostałe partie).
 function minorityExemptIds(pollsObj, registry) {
   return Object.keys(pollsObj).filter((id) => registry[id]?.minority);
+}
+
+// Próg sejmowy zależy od statusu komitetu: mniejszość / koalicja / partia.
+function sejmThresholdsById(pollsObj, registry, settings = {}) {
+  const minority = Number(settings.sejmMinorityThreshold ?? 0);
+  const party = Number(settings.sejmPartyThreshold ?? settings.sejmThreshold ?? 5);
+  const coalition = Number(settings.sejmCoalitionThreshold ?? 8);
+  return Object.fromEntries(Object.keys(pollsObj).map((id) => {
+    const p = registry[id] || {};
+    return [id, p.minority ? minority : p.coalition ? coalition : party];
+  }));
 }
 
 function normalize(pollsObj) {
@@ -1823,6 +1834,13 @@ function applyXpGain(player, amount) {
 function migrateGameState(raw) {
   if (!raw || typeof raw !== "object") return raw;
   const state = { ...raw };
+  state.settings = {
+    ...(state.settings || {}),
+    sejmPartyThreshold: state.settings?.sejmPartyThreshold ?? state.settings?.sejmThreshold ?? 5,
+    sejmCoalitionThreshold: state.settings?.sejmCoalitionThreshold ?? 8,
+    sejmMinorityThreshold: state.settings?.sejmMinorityThreshold ?? 0,
+    epThreshold: state.settings?.epThreshold ?? 5,
+  };
   if (!state.gameMode) state.gameMode = "simulation";
   if (state.player === undefined) state.player = null;
   if (!state.playerRelations) state.playerRelations = {};
@@ -2214,10 +2232,12 @@ function buildInitialState(config) {
   // dotychczasowe zachowanie z normalizacją sondaży startowych.
   const startPolls = config.preservePollValues ? { ...rawPolls } : normalize(rawPolls);
 
-  const sejmThreshold = Number.isFinite(Number(config.settings?.sejmThreshold)) ? Number(config.settings.sejmThreshold) : 5;
+  const sejmPartyThreshold = Number.isFinite(Number(config.settings?.sejmPartyThreshold ?? config.settings?.sejmThreshold)) ? Number(config.settings.sejmPartyThreshold ?? config.settings.sejmThreshold) : 5;
+  const sejmCoalitionThreshold = Number.isFinite(Number(config.settings?.sejmCoalitionThreshold)) ? Number(config.settings.sejmCoalitionThreshold) : 8;
+  const sejmMinorityThreshold = Number.isFinite(Number(config.settings?.sejmMinorityThreshold)) ? Number(config.settings.sejmMinorityThreshold) : 0;
   const epThreshold = Number.isFinite(Number(config.settings?.epThreshold)) ? Number(config.settings.epThreshold) : 5;
 
-  const sejmSeats = dhondt(startPolls, sejmSeatsTotal, sejmThreshold, minorityExemptIds(startPolls, registry));
+  const sejmSeats = dhondt(startPolls, sejmSeatsTotal, sejmPartyThreshold, [], sejmThresholdsById(startPolls, registry, { sejmPartyThreshold, sejmCoalitionThreshold, sejmMinorityThreshold }));
   const senatSeats = dhondt(startPolls, SENAT_SEATS, 0);
   const epSeats = dhondt(startPolls, EP_SEATS, epThreshold);
   const sejmikControl = simulateSejmiki(startPolls);
@@ -2283,7 +2303,9 @@ function buildInitialState(config) {
       newPartiesChance: config.settings?.newPartiesChance ?? 5,
       randomEventsEnabled: config.settings?.randomEventsEnabled !== false,
       randomEventsChance: config.settings?.randomEventsChance ?? 18,
-      sejmThreshold,
+      sejmPartyThreshold,
+      sejmCoalitionThreshold,
+      sejmMinorityThreshold,
       epThreshold,
       // §29: w trybie symulacji gracz może wyłączyć zatrzymywanie się szybkiej
       // symulacji na wyborach (Sejm/EP/samorząd/prezydent) — domyślnie
@@ -2465,11 +2487,11 @@ const TEMPLATES = [
       prezydent: { month: 11, year: 1995 },
     },
     parties: [
-      { name: "SLD", full: "Sojusz Lewicy Demokratycznej", bloc: "centrolewica", start: 20.41 },
+      { name: "SLD", full: "Sojusz Lewicy Demokratycznej", bloc: "centrolewica", start: 20.41, coalition: true },
       { name: "PSL", full: "Polskie Stronnictwo Ludowe", bloc: "prawica", start: 15.4 },
       { name: "UD", full: "Unia Demokratyczna", bloc: "centroprawica", start: 10.59 },
       { name: "UP", full: "Unia Pracy", bloc: "centrolewica", start: 7.28 },
-      { name: "KWW", full: "Katolicki Komitet Wyborczy \"Ojczyzna\"", bloc: "centroprawica", start: 6.37 },
+      { name: "KWW", full: "Katolicki Komitet Wyborczy \"Ojczyzna\"", bloc: "centroprawica", start: 6.37, coalition: true },
       { name: "KPN", full: "Konfederacja Polski Niepodległej", bloc: "prawica", start: 5.77 },
       { name: "BBWR", full: "Bezpartyjny Blok Wspierania Reform", bloc: "centroprawica", start: 5.41 },
       { name: "KO\"S\"", full: "Komitet Obywatelski \"Solidarność\"", bloc: "centrum", start: 4.9 },
@@ -2519,7 +2541,7 @@ const TEMPLATES = [
       prezydent: { month: 10, year: 2000 },
     },
     parties: [
-      { name: "AWS", full: "Akcja Wyborcza Solidarność", bloc: "centroprawica", start: 33.83 },
+      { name: "AWS", full: "Akcja Wyborcza Solidarność", bloc: "centroprawica", start: 33.83, coalition: true },
       { name: "SLD", full: "Sojusz Lewicy Demokratycznej", bloc: "centrolewica", start: 27.13 },
       { name: "UW", full: "Unia Wolności", bloc: "centroprawica", start: 13.37 },
       { name: "PSL", full: "Polskie Stronnictwo Ludowe", bloc: "prawica", start: 7.31 },
@@ -2601,13 +2623,13 @@ const TEMPLATES = [
       prezydent: { month: 10, year: 2005 },
     },
     parties: [
-      { name: "SLD-UP", full: "Sojusz Lewicy Demokratycznej-Unia Pracy", bloc: "centrolewica", start: 41.04 },
+      { name: "SLD-UP", full: "Sojusz Lewicy Demokratycznej-Unia Pracy", bloc: "centrolewica", start: 41.04, coalition: true },
       { name: "PO", full: "Platforma Obywatelska", bloc: "centroprawica", start: 12.68 },
       { name: "SRP", full: "Samoobrona Rzeczpospolitej Polskiej", bloc: "lewica", start: 10.2 },
       { name: "PiS", full: "Prawo i Sprawiedliwość", bloc: "prawica", start: 9.5 },
       { name: "PSL", full: "Polskie Stronnictwo Ludowe", bloc: "prawica", start: 8.98 },
       { name: "LPR", full: "Liga Polskich Rodzin", bloc: "prawica", start: 7.87 },
-      { name: "AWS", full: "Akcja Wyborcza Solidarność", bloc: "centroprawica", start: 5.6 },
+      { name: "AWS", full: "Akcja Wyborcza Solidarność", bloc: "centroprawica", start: 5.6, coalition: true },
       { name: "UW", full: "Unia Wolności", bloc: "centroprawica", start: 3.1 },
       { name: "ARS", full: "Alternatywa Ruch Społeczny", bloc: "lewica", start: 0.42 },
       { name: "KWMN", full: "Komitet Wyborczy Mniejszość Niemiecka", bloc: "centrum", start: 0.36, minority: true },
@@ -2798,7 +2820,7 @@ const TEMPLATES = [
     parties: [
       { name: "PO", full: "Platforma Obywatelska", bloc: "centroprawica", start: 41.5 },
       { name: "PiS", full: "Prawo i Sprawiedliwość", bloc: "prawica", start: 32.1 },
-      { name: "LiD", full: "Lewica i Demokraci", bloc: "centrolewica", start: 13.2 },
+      { name: "LiD", full: "Lewica i Demokraci", bloc: "centrolewica", start: 13.2, coalition: true },
       { name: "PSL", full: "Polskie Stronnictwo Ludowe", bloc: "prawica", start: 8.9 },
       { name: "KWMN", full: "Komitet Wyborczy Mniejszość Niemiecka", bloc: "centrum", start: 0.2, minority: true },
       { name: "SRP", full: "Samoobrona Rzeczpospolitej Polskiej", bloc: "lewica", start: 1.53 },
@@ -3032,7 +3054,7 @@ const TEMPLATES = [
       { name: "PO", full: "Platforma Obywatelska", bloc: "centroprawica", start: 24.09 },
       { name: "K'15", full: "Kukiz'15", bloc: "prawica", start: 8.81 },
       { name: ".Nowoczesna", full: ".Nowoczesna", bloc: "centroprawica", start: 7.6 },
-      { name: "ZL", full: "Zjednoczona Lewica", bloc: "centrolewica", start: 7.55 },
+      { name: "ZL", full: "Zjednoczona Lewica", bloc: "centrolewica", start: 7.55, coalition: true },
       { name: "PSL", full: "Polskie Stronnictwo Ludowe", bloc: "prawica", start: 5.13 },
       { name: "KORWiN", full: "Koalicja Odnowy Rzeczypospolitej Wolność i Nadzieja", bloc: "skrajna_prawica", start: 4.76 },
       { name: "Razem", full: "Lewica Razem", bloc: "centrolewica", start: 3.62 },
@@ -3119,7 +3141,7 @@ const TEMPLATES = [
     },
     parties: [
       { name: "PiS", full: "Prawo i Sprawiedliwość", bloc: "prawica", start: 43.59 },
-      { name: "KO", full: "Koalicja Obywatelska", bloc: "centroprawica", start: 27.4 },
+      { name: "KO", full: "Koalicja Obywatelska", bloc: "centroprawica", start: 27.4, coalition: true },
       { name: "Lewica", full: "Lewica", bloc: "centrolewica", start: 12.56 },
       { name: "KP", full: "Koalicja Polska", bloc: "centrum", start: 8.55 },
       { name: "KWiN", full: "Konfederacja Wolność i Niepodległość", bloc: "skrajna_prawica", start: 6.81 },
@@ -3168,8 +3190,8 @@ const TEMPLATES = [
     },
     parties: [
       { name: "ZP", full: "Zjednoczona Prawica", bloc: "centroprawica", start: 35.38 },
-      { name: "KO", full: "Koalicja Obywatelska", bloc: "centroprawica", start: 30.7 },
-      { name: "TD", full: "Trzecia Droga", bloc: "centroprawica", start: 14.4 },
+      { name: "KO", full: "Koalicja Obywatelska", bloc: "centroprawica", start: 30.7, coalition: true },
+      { name: "TD", full: "Trzecia Droga", bloc: "centroprawica", start: 14.4, coalition: true },
       { name: "Lewica", full: "Lewica", bloc: "centrolewica", start: 8.61 },
       { name: "KWiN", full: "Konfederacja", bloc: "skrajna_prawica", start: 7.16 },
       { name: "BS", full: "Bezpartyjni Samorządowcy", bloc: "prawica", start: 1.86 },
@@ -3370,6 +3392,7 @@ const SEARCHABLE_PARTY_POOL = GLOBAL_PARTY_POOL.map((p) => ({
   full: p.full || p.name,
   bloc: p.bloc,
   minority: !!p.minority,
+  coalition: !!p.coalition,
   avg: Math.max(0.01, KUMULACJA_AVG_BY_NAME[p.name] ?? 1),
 }));
 
@@ -4082,7 +4105,7 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
   const [schedule, setSchedule] = useState(() => initialSchedule({ year: today.getFullYear(), month: today.getMonth() + 1 }));
 
   const [parties, setParties] = useState([]);
-  const [draft, setDraft] = useState({ name: "", full: "", bloc: "centrum", color: PALETTE[0], start: "5", minority: false });
+  const [draft, setDraft] = useState({ name: "", full: "", bloc: "centrum", color: PALETTE[0], start: "5", minority: false, coalition: false });
   const [partySearch, setPartySearch] = useState("");
   const [partySearchStart, setPartySearchStart] = useState("");
 
@@ -4097,7 +4120,9 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
     newPartiesChance: 5,
     randomEventsEnabled: true,
     randomEventsChance: 18,
-    sejmThreshold: 5,
+    sejmPartyThreshold: 5,
+    sejmCoalitionThreshold: 8,
+    sejmMinorityThreshold: 0,
     epThreshold: 5,
   });
 
@@ -4182,6 +4207,7 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
         bloc: p.bloc,
         start: p.start,
         minority: !!p.minority,
+        coalition: !!p.coalition,
       };
     });
     setParties(nextParties);
@@ -4202,9 +4228,10 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
       bloc: draft.bloc,
       start: startVal,
       minority: draft.minority,
+      coalition: draft.coalition,
     };
     setParties((prev) => [...prev, next]);
-    setDraft({ name: "", full: "", bloc: draft.bloc, color: randomColor([...parties.map((p) => p.color), draft.color]), start: "5", minority: false });
+    setDraft({ name: "", full: "", bloc: draft.bloc, color: randomColor([...parties.map((p) => p.color), draft.color]), start: "5", minority: false, coalition: false });
     setActiveTemplateKey(null);
   }
 
@@ -4218,7 +4245,7 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
       const id = uniqueId(slugify(entry.name), prev.map((p) => p.id));
       return [
         ...prev,
-        { id, name: entry.name, full: entry.full, color: randomColor(prev.map((p) => p.color)), bloc: entry.bloc, start: startVal, minority: entry.minority },
+        { id, name: entry.name, full: entry.full, color: randomColor(prev.map((p) => p.color)), bloc: entry.bloc, start: startVal, minority: entry.minority, coalition: !!entry.coalition },
       ];
     });
   }
@@ -4907,6 +4934,15 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
             />
             Partia mniejszości narodowej (zwolniona z progu wyborczego do Sejmu)
           </label>
+          <label className="flex items-center gap-2 mt-2 text-xs text-slate-400 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={draft.coalition}
+              onChange={(e) => setDraft((d) => ({ ...d, coalition: e.target.checked }))}
+              className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-800 accent-red-600"
+            />
+            Komitet koalicyjny (stosuje próg koalicyjny do Sejmu)
+          </label>
         </div>
 
         {/* PARTIE POGRUPOWANE W BLOKI */}
@@ -4972,6 +5008,11 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
                                 MN
                               </span>
                             )}
+                            {p.coalition && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-500/20 text-sky-400 border border-sky-500/30" title="Komitet koalicyjny — próg koalicyjny">
+                                KOAL.
+                              </span>
+                            )}
                             <button
                               onClick={() => removePartyDraft(p.id)}
                               title="Usuń partię"
@@ -4980,6 +5021,16 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
                               <Trash2 size={13} />
                             </button>
                           </div>
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2">
+                          <label className="flex items-center gap-1.5 text-[11px] text-slate-500 cursor-pointer">
+                            <input type="checkbox" checked={!!p.minority} onChange={(e) => changePartyDraftField(p.id, "minority", e.target.checked)} />
+                            Komitet mniejszości narodowej
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[11px] text-slate-500 cursor-pointer">
+                            <input type="checkbox" checked={!!p.coalition} onChange={(e) => changePartyDraftField(p.id, "coalition", e.target.checked)} />
+                            Komitet koalicyjny
+                          </label>
                         </div>
                       </div>
                     ))}
@@ -5032,49 +5083,39 @@ function SetupScreen({ onStart, autosave, saves, onContinueAutosave, onLoadSave,
           <div className="flex items-center gap-2 text-sm uppercase tracking-wide text-slate-400 mb-3">
             <Landmark size={14} /> Progi wyborcze
           </div>
-          <div className="flex flex-wrap gap-6">
-            <div>
-              <label className="text-xs text-slate-500 block mb-1">Sejm (partie mniejszości narodowej są zwolnione)</label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number" min="0" max="50" step="0.5"
-                  value={settings.sejmThreshold}
-                  onChange={(e) => setSettings((s) => ({ ...s, sejmThreshold: Math.max(0, Number(e.target.value) || 0) }))}
-                  className="w-20 bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200 font-mono"
-                /> %
-                {settings.sejmThreshold !== 5 && (
-                  <button
-                    onClick={() => setSettings((s) => ({ ...s, sejmThreshold: 5 }))}
-                    className="text-xs text-slate-500 hover:text-slate-300 underline underline-offset-2"
-                  >
-                    domyślne (5%)
-                  </button>
-                )}
+          <p className="text-xs text-slate-500 mb-3">
+            Progi do Sejmu są ustalane osobno dla każdego rodzaju komitetu. Status mniejszości narodowej ma pierwszeństwo przed statusem koalicji.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {[
+              ["sejmMinorityThreshold", "Mniejszość narodowa", 0],
+              ["sejmPartyThreshold", "Komitet partyjny", 5],
+              ["sejmCoalitionThreshold", "Komitet koalicyjny", 8],
+              ["epThreshold", "Parlament Europejski", 5],
+            ].map(([key, label, defaultValue]) => (
+              <div key={key}>
+                <label className="text-xs text-slate-500 block mb-1">{label}</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number" min="0" max="50" step="0.5"
+                    value={settings[key]}
+                    onChange={(e) => setSettings((s) => ({ ...s, [key]: Math.max(0, Math.min(50, Number(e.target.value) || 0)) }))}
+                    className="w-24 bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200 font-mono"
+                  /> %
+                  {settings[key] !== defaultValue && (
+                    <button
+                      onClick={() => setSettings((s) => ({ ...s, [key]: defaultValue }))}
+                      className="text-xs text-slate-500 hover:text-slate-300 underline underline-offset-2"
+                    >
+                      domyślne
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-            <div>
-              <label className="text-xs text-slate-500 block mb-1">Parlament Europejski</label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number" min="0" max="50" step="0.5"
-                  value={settings.epThreshold}
-                  onChange={(e) => setSettings((s) => ({ ...s, epThreshold: Math.max(0, Number(e.target.value) || 0) }))}
-                  className="w-20 bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-sm text-slate-200 font-mono"
-                /> %
-                {settings.epThreshold !== 5 && (
-                  <button
-                    onClick={() => setSettings((s) => ({ ...s, epThreshold: 5 }))}
-                    className="text-xs text-slate-500 hover:text-slate-300 underline underline-offset-2"
-                  >
-                    domyślne (5%)
-                  </button>
-                )}
-              </div>
-            </div>
+            ))}
           </div>
-          <p className="text-xs text-slate-600 mt-2">
-            Domyślnie ustawowe 5%. Senat nie ma progu wyborczego (okręgi jednomandatowe). Zmiana wpływa na podział
-            mandatów metodą d'Hondta w kolejnych wyborach danego typu.
+          <p className="text-xs text-slate-600 mt-3">
+            Domyślnie: mniejszość narodowa 0%, komitet partyjny 5%, komitet koalicyjny 8%, Parlament Europejski 5%. Senat nie ma progu wyborczego.
           </p>
         </div>
 
@@ -6111,8 +6152,7 @@ export default function PolskiSymulatorPolityczny() {
       });
 
       if (sameDate(newDate, schedule.sejm) && prevActiveParties.length) {
-        const exempt = minorityExemptIds(polls, registry);
-        sejmSeats = dhondt(polls, sejmSeatsTotal, settings.sejmThreshold ?? 5, exempt);
+        sejmSeats = dhondt(polls, sejmSeatsTotal, settings.sejmPartyThreshold ?? settings.sejmThreshold ?? 5, [], sejmThresholdsById(polls, registry, settings));
         senatSeats = dhondt(polls, SENAT_SEATS, 0);
 
         // BUGFIX: jeśli partia gracza-posła/senatora nie przekroczyła progu
